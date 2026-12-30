@@ -5,7 +5,7 @@ import type { notify as lrNotify } from '@jgoz/esbuild-plugin-livereload';
 import type { Message } from 'esbuild';
 import pc from 'picocolors';
 
-import type { Logger, TypecheckPluginOptions } from './types';
+import type { Logger, TypecheckPluginOptions, TypecheckResult } from './types';
 import type { TypescriptWorkerOptions, WorkerMessage } from './typescript-worker';
 
 const SUCCESS = process.platform === 'win32' ? '√' : '✔';
@@ -36,6 +36,12 @@ try {
   notify = require('@jgoz/esbuild-plugin-livereload').notify;
 } catch {}
 
+interface PendingRun {
+  promise: Promise<TypecheckResult>;
+  resolve: (result: TypecheckResult) => void;
+  reject: (err: unknown) => void;
+}
+
 export interface TypecheckRunnerOptions extends TypecheckPluginOptions {
   absWorkingDir: string;
 }
@@ -44,11 +50,14 @@ export class TypecheckRunner {
   configPath: string;
   logger: Logger;
   worker: Worker;
+  private pendingRuns: PendingRun[] = [];
 
   constructor({
     absWorkingDir: basedir,
+    blocking = false,
     logger = DEFAULT_LOGGER,
     omitStartLog,
+    onFinish,
     watch,
     ...options
   }: TypecheckRunnerOptions) {
@@ -90,12 +99,27 @@ export class TypecheckRunner {
           errors.push(...msg.diagnostics.filter(d => d.type === 'error').map(d => d.message));
           warnings.push(...msg.diagnostics.filter(d => d.type === 'warning').map(d => d.message));
 
-          const err = pc.isColorSupported ? msg.output.pretty : msg.output.standard;
-          if (err) console.error(err);
+          if (!blocking) {
+            const err = pc.isColorSupported ? msg.output.pretty : msg.output.standard;
+            if (err) console.error(err);
+          }
           break;
         }
         case 'done': {
-          notify('typecheck-plugin', { added: [], removed: [], updated: [], errors, warnings });
+          const result: TypecheckResult = {
+            errors: [...errors],
+            warnings: [...warnings],
+            errorCount: msg.errorCount,
+            duration: msg.duration,
+          };
+
+          notify('typecheck-plugin', {
+            added: [],
+            removed: [],
+            updated: [],
+            errors: result.errors,
+            warnings: result.warnings,
+          });
 
           if (msg.errorCount) {
             logFailed(
@@ -109,6 +133,32 @@ export class TypecheckRunner {
             process.exitCode = 0;
           }
 
+          const run = this.pendingRuns.shift();
+
+          if (onFinish) {
+            if (blocking) {
+              Promise.resolve()
+                .then(() => onFinish(result))
+                .then(
+                  () => run?.resolve(result),
+                  err => {
+                    process.exitCode = 1;
+                    run?.reject(err);
+                  },
+                );
+            } else {
+              Promise.resolve()
+                .then(() => onFinish(result))
+                .catch(err => {
+                  console.error(err);
+                  process.exitCode = 1;
+                });
+              run?.resolve(result);
+            }
+          } else {
+            run?.resolve(result);
+          }
+
           break;
         }
         case 'build':
@@ -119,15 +169,37 @@ export class TypecheckRunner {
     this.worker.on('error', e => {
       console.error(e);
       process.exitCode = 1;
+      for (const run of this.pendingRuns.splice(0)) {
+        run.reject(e);
+      }
     });
 
     this.worker.on('exit', code => {
       if (code !== 0) process.exitCode = code;
+      const pending = this.pendingRuns.splice(0);
+      if (pending.length) {
+        const err = new Error(
+          code !== 0
+            ? `Typecheck worker exited unexpectedly with code ${code}`
+            : 'Typecheck worker exited before completing',
+        );
+        for (const run of pending) {
+          run.reject(err);
+        }
+      }
     });
   }
 
-  start() {
+  start(): Promise<TypecheckResult> {
+    let resolve!: (result: TypecheckResult) => void;
+    let reject!: (err: unknown) => void;
+    const promise = new Promise<TypecheckResult>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    this.pendingRuns.push({ promise, resolve, reject });
     this.worker.postMessage(BUILD_MSG);
+    return promise;
   }
 }
 

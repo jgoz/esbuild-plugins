@@ -1,4 +1,12 @@
+import type { Message } from 'esbuild';
 import type ts from 'typescript';
+
+export interface TypecheckResult {
+  errors: Message[];
+  warnings: Message[];
+  errorCount: number;
+  duration: number;
+}
 
 export interface Logger {
   info: (message: string) => void;
@@ -70,6 +78,22 @@ export interface TypecheckPluginOptions {
    * @default false
    */
   omitStartLog?: boolean;
+
+  /**
+   * Wait for typechecking to finish in esbuild's `onEnd` hook and report diagnostics back to
+   * esbuild so builds fail on type errors. Incompatible with `watch: true`.
+   *
+   * Note that esbuild may still emit output files before `onEnd` runs unless `write: false` is set.
+   *
+   * @default false
+   */
+  blocking?: boolean;
+
+  /**
+   * Callback invoked when a typecheck run finishes. Awaited before `onEnd` resolves when `blocking:
+   * true`.
+   */
+  onFinish?: (result: TypecheckResult) => void | Promise<void>;
 
   /** Enable typescript's watch mode */
   watch?: boolean;
